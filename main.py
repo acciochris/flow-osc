@@ -208,7 +208,7 @@ async def main():
             pass
 
         logger.info("notification started")
-        
+
         # initialize fader banks
         for i in [4, 3, 2, 1, 0]:
             flow8.switch_layer(i)
