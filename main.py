@@ -8,13 +8,12 @@ from bleak.exc import BleakError
 
 from pythonosc.udp_client import SimpleUDPClient
 from pythonosc.osc_message import OscMessage
-from pythonosc.osc_bundle import OscBundle, ParseError
+from pythonosc.osc_bundle import OscBundle
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 AUTH = bytes.fromhex("3901900ce7b35e247955a227c3af332a111780")
-AUTH2 = bytes.fromhex("3901B5DC808D9460ECFB7D2EE3EE11BCF1C1AE")
 
 
 def ble_encode(opcode: int, data):
@@ -66,7 +65,7 @@ class FLOW8:
                     return
 
                 fader, layer, value = struct.unpack("!BBBx", data)
-                logger.info("fader: %x, layer: %x, value: %x", fader, layer, value)
+                logger.debug("fader: %x, layer: %x, value: %x", fader, layer, value)
 
                 if 0 <= fader < FLOW8.NUM_FADERS:
                     self.faders[FLOW8.LAYER_MAP[layer]][fader] = value
@@ -80,7 +79,7 @@ class FLOW8:
             case 0x4101:
                 (layer,) = struct.unpack("!Bx", data)
                 self.switch_layer(FLOW8.LAYER_MAP[layer])
-                logger.info("switched to layer %x", layer)
+                logger.debug("switched to layer %x", layer)
 
             case _:
                 logger.warning("unknown opcode %x", opcode)
@@ -109,7 +108,7 @@ class FLOW8:
             logger.debug(str(e))
             asyncio.create_task(self._switch_layer_impl(layer))
             return
-        
+
         for msg in msgs:
             logger.debug(str(msg))
 
@@ -133,7 +132,7 @@ class FLOW8:
 
                 fader = int(components[-2]) - 1
                 faders.remove(fader)
-                
+
                 value = int(msg.params[0] * 0xFF)
                 if self.faders[layer][fader] != value:
                     self.faders[layer][fader] = value
@@ -209,8 +208,12 @@ async def main():
             pass
 
         logger.info("notification started")
+        
+        # initialize fader banks
+        for i in [4, 3, 2, 1, 0]:
+            flow8.switch_layer(i)
 
-        for _ in range(1000):
+        while True:
             await asyncio.sleep(1)
 
 
