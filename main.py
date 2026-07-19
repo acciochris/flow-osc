@@ -10,7 +10,7 @@ from pythonosc.udp_client import SimpleUDPClient
 from pythonosc.osc_message import OscMessage
 from pythonosc.osc_bundle import OscBundle
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
 
 AUTH = bytes.fromhex("3901900ce7b35e247955a227c3af332a111780")
@@ -22,6 +22,36 @@ def ble_encode(opcode: int, data):
         x.to_bytes(max(1, (x.bit_length() + 7) // 8), "big") for x in [opcode, *data]
     )
     return buffer + (sum(buffer) & 0xFF).to_bytes()
+
+
+def osc_receive(client: SimpleUDPClient, timeout: float = 0, interval: float = 0):
+    msgs = []
+    buffer = client.receive(timeout=timeout)
+
+    while buffer:
+        if OscBundle.dgram_is_bundle(buffer):
+            msgs.extend(OscBundle(buffer))
+        else:
+            msgs.append(OscMessage(buffer))
+        buffer = client.receive(timeout=interval)
+
+    return msgs
+
+
+def osc_parse_volumes(msgs: list[OscMessage]):
+    updates = []
+    for msg in msgs:
+        components = msg.address.split("/")
+        if components[-1] != "volume":
+            continue
+
+        value = int(msg.params[0] * 0xFF)
+
+        if components[-2] == "master":
+            updates.append((0, value))
+        elif components[-2].isdigit():
+            updates.append((int(components[-2]), value))
+    return updates
 
 
 class FLOW8:
@@ -85,6 +115,9 @@ class FLOW8:
                 logger.warning("unknown opcode %x", opcode)
 
     def switch_layer(self, layer):
+        if self.current_layer == layer:
+            return
+
         # clear osc messages
         while self.osc_client.receive():
             pass
@@ -127,7 +160,7 @@ class FLOW8:
             # explicitly specified values from REAPER
             for msg in msgs:
                 components = msg.address.split("/")
-                if components[-1] != "volume":
+                if components[-1] != "volume" or not components[-2].isdigit():
                     continue
 
                 fader = int(components[-2]) - 1
@@ -163,6 +196,14 @@ class FLOW8:
 
         self._switching_layers = False
 
+    async def ble_update_multiple(self, updates: list[tuple[int, int, int]]):
+        for layer, fader, value in updates:
+            await self.ble_update_fader(
+                layer=layer,
+                fader=fader,
+                value=value,
+            )
+
     async def ble_update_fader(self, layer, fader, value):
         flow8_layer = FLOW8.LAYER_MAP_INV[layer]
         await self.ble_client.write_gatt_char(
@@ -179,6 +220,30 @@ class FLOW8:
 
         # receive the response if possible, but we don't need to do anything
         self.osc_client.receive()
+
+    async def osc_initialize(self):
+        # select the right bank, but we ignore the response cuz we don't know what state
+        # reaper was in previously
+        self.osc_client.send_message("/device/track/bank/select", self.current_layer + 1)
+        osc_receive(self.osc_client, timeout=0.5, interval=0.1)
+
+        # refresh control surfaces
+        self.osc_client.send_message("/action", 41743)
+        for fader, value in osc_parse_volumes(
+            osc_receive(self.osc_client, timeout=1, interval=0.5)
+        ):
+            if fader == 0 and self.master != value:
+                self.master = value
+                await self.ble_update_fader(
+                    layer=self.current_layer,
+                    fader=FLOW8.LAYER_MAP_INV[self.current_layer],
+                    value=value,
+                )
+            elif self.faders[self.current_layer][fader - 1] != value:
+                self.faders[self.current_layer][fader - 1] = value
+                await self.ble_update_fader(
+                    layer=self.current_layer, fader=fader - 1, value=value
+                )
 
 
 async def main():
@@ -202,6 +267,8 @@ async def main():
         await client.write_gatt_char(char, AUTH, response=True)
         logger.info("authenticated")
 
+        await flow8.osc_initialize()
+
         try:
             await client.start_notify(char, flow8.ble_receive)
         except BleakError:
@@ -210,8 +277,8 @@ async def main():
         logger.info("notification started")
 
         # initialize fader banks
-        for i in [4, 3, 2, 1, 0]:
-            flow8.switch_layer(i)
+        # for i in [4, 3, 2, 1, 0]:
+        #     flow8.switch_layer(i)
 
         while True:
             await asyncio.sleep(1)
