@@ -10,7 +10,7 @@ from pythonosc.udp_client import SimpleUDPClient
 from pythonosc.osc_message import OscMessage
 from pythonosc.osc_bundle import OscBundle
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 AUTH = bytes.fromhex("3901900ce7b35e247955a227c3af332a111780")
@@ -38,7 +38,7 @@ def osc_receive(client: SimpleUDPClient, timeout: float = 0, interval: float = 0
     return msgs
 
 
-def osc_parse_volumes(msgs: list[OscMessage]):
+def osc_parse_volumes(msgs: list[OscMessage]) -> list[tuple[int, int]]:
     updates = []
     for msg in msgs:
         components = msg.address.split("/")
@@ -77,10 +77,11 @@ class FLOW8:
         ]
         self.master = 0
         self.current_layer = 0
-        self._switching_layers = False
+        self._switching_layers = 0
         self.ble_client = ble_client
         self.ble_char = ble_char
         self.osc_client = osc_client
+        self._tasks = set()
 
     def ble_receive(self, _sender, buffer: bytearray):
         logger.debug("received: %s", buffer.hex(" "))
@@ -92,6 +93,7 @@ class FLOW8:
             case 0x0601:
                 # changing faders during layer switch is unsafe
                 if self._switching_layers:
+                    logger.debug("%d", self._switching_layers)
                     return
 
                 fader, layer, value = struct.unpack("!BBBx", data)
@@ -122,87 +124,64 @@ class FLOW8:
         while self.osc_client.receive():
             pass
 
-        self._switching_layers = True
+        self._switching_layers += 1
         self.osc_client.send_message("/device/track/bank/select", layer + 1)
 
-        # wait for message
-        buffer = self.osc_client.receive(0.2)
+        self._switch_layer_impl(
+            layer, osc_parse_volumes(osc_receive(self.osc_client, 0.2, 0.1))
+        )
 
-        if not buffer:  # no message received
-            asyncio.create_task(self._switch_layer_impl(layer))
-            return
-
-        try:
-            if OscBundle.dgram_is_bundle(buffer):
-                msgs = list(OscBundle(buffer))
-            else:
-                msgs = [OscMessage(buffer)]
-        except Exception as e:
-            logger.debug(str(e))
-            asyncio.create_task(self._switch_layer_impl(layer))
-            return
-
-        for msg in msgs:
-            logger.debug(str(msg))
-
-        asyncio.create_task(self._switch_layer_impl(layer, msgs[1:]))
-
-    async def _switch_layer_impl(self, layer, msgs: list[OscMessage] | None = None):
+    def _switch_layer_impl(self, layer, new_volumes: list[tuple[int, int]]):
         old_layer = self.current_layer
         self.current_layer = layer
 
-        logger.debug("here")
-
-        if msgs is not None:
+        to_be_updated = []
+        if new_volumes:
             faders = set(range(FLOW8.NUM_FADERS))
-            to_be_updated = []
 
-            # explicitly specified values from REAPER
-            for msg in msgs:
-                components = msg.address.split("/")
-                if components[-1] != "volume" or not components[-2].isdigit():
+            for fader, value in new_volumes:
+                if fader == 0:
+                    # master shouldn't have changed between layers
+                    # reaper still sends it in some cases...
                     continue
 
-                fader = int(components[-2]) - 1
+                # work with 0-indexed faders
+                fader -= 1
                 faders.remove(fader)
-
-                value = int(msg.params[0] * 0xFF)
-                if self.faders[layer][fader] != value:
-                    self.faders[layer][fader] = value
-                    to_be_updated.append((fader, self.faders[layer][fader]))
+                self.faders[layer][fader] = value
+                to_be_updated.append((fader, value))
 
             # remaining faders not explicitly specified
             for fader in faders:
-                if self.faders[old_layer][fader] == self.faders[layer][fader]:
-                    continue
+                value = self.faders[old_layer][fader]
+                self.faders[layer][fader] = value
+                to_be_updated.append((fader, value))
 
-                self.faders[layer][fader] = self.faders[old_layer][fader]
-                to_be_updated.append((fader, self.faders[layer][fader]))
+        to_be_updated.append((FLOW8.LAYER_MAP_INV[layer], self.master))
+        logger.debug(str(to_be_updated))
 
-            logger.debug(str(to_be_updated))
-
-            for fader, value in to_be_updated:
-                await self.ble_update_fader(
-                    layer=layer,
-                    fader=fader,
-                    value=value,
-                )
-
-        await self.ble_update_fader(
-            layer=layer,
-            fader=FLOW8.LAYER_MAP_INV[layer],
-            value=self.master,
+        task = asyncio.create_task(
+            self._ble_switch_layer(layer=layer, updates=to_be_updated)
         )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-        self._switching_layers = False
-
-    async def ble_update_multiple(self, updates: list[tuple[int, int, int]]):
-        for layer, fader, value in updates:
-            await self.ble_update_fader(
-                layer=layer,
-                fader=fader,
-                value=value,
-            )
+    async def _ble_switch_layer(self, layer: int, updates: list[tuple[int, int]]):
+        try:
+            async with asyncio.timeout(1):
+                for fader, value in updates:
+                    logger.debug("write to ble, %d, %d, %d", layer, fader, value)
+                    await self.ble_update_fader(
+                        layer=layer,
+                        fader=fader,
+                        value=value,
+                    )
+        except asyncio.TimeoutError:
+            pass
+        except Exception as e:
+            logger.debug(str(e))
+        finally:
+            self._switching_layers -= 1
 
     async def ble_update_fader(self, layer, fader, value):
         flow8_layer = FLOW8.LAYER_MAP_INV[layer]
@@ -224,7 +203,9 @@ class FLOW8:
     async def osc_initialize(self):
         # select the right bank, but we ignore the response cuz we don't know what state
         # reaper was in previously
-        self.osc_client.send_message("/device/track/bank/select", self.current_layer + 1)
+        self.osc_client.send_message(
+            "/device/track/bank/select", self.current_layer + 1
+        )
         osc_receive(self.osc_client, timeout=0.5, interval=0.1)
 
         # refresh control surfaces
@@ -232,17 +213,19 @@ class FLOW8:
         for fader, value in osc_parse_volumes(
             osc_receive(self.osc_client, timeout=1, interval=0.5)
         ):
-            if fader == 0 and self.master != value:
+            if fader == 0:
                 self.master = value
                 await self.ble_update_fader(
                     layer=self.current_layer,
                     fader=FLOW8.LAYER_MAP_INV[self.current_layer],
                     value=value,
                 )
-            elif self.faders[self.current_layer][fader - 1] != value:
+            else:
                 self.faders[self.current_layer][fader - 1] = value
                 await self.ble_update_fader(
-                    layer=self.current_layer, fader=fader - 1, value=value
+                    layer=self.current_layer,
+                    fader=fader - 1,
+                    value=value,
                 )
 
 
